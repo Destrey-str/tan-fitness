@@ -1,0 +1,175 @@
+# AGENTS.md
+
+给后续编码助手的交接说明。改代码前先读完。标识符、字段名、命令保持原样，不要翻译。
+
+## 1. 项目概览与部署
+
+减脂笔记（仓库 `Destrey-str/tan-fitness`，`package.json` 包名 `jianzhi-notes`）是 Vite + React + TypeScript 的 PWA。界面为简体中文，主要在 iPhone 上以主屏幕 PWA 使用，交互按移动端优先。
+
+- 线上地址：`https://destrey-str.github.io/tan-fitness/`
+- 推送到 `main` 会触发 `.github/workflows/pages.yml`（也可 `workflow_dispatch`）。流程：Node 22、`npm ci`、`npm test`、`VITE_BASE=/tan-fitness/ npm run build`，再用 `actions/configure-pages`（`enablement: true`）、`actions/upload-pages-artifact`、`actions/deploy-pages` 发布。权限：`contents: read`、`pages: write`、`id-token: write`。
+- Pages 源必须是 GitHub Actions。项目站路径是 `/tan-fitness/`。本地开发不要设置 `VITE_BASE`，此时 `base` 为 `/`。
+- `scripts/pages-fallback.mjs` 在构建后把 `dist/index.html` 复制为 `dist/404.html`，并写入 `dist/.nojekyll`。
+- 开发服务器和 preview 都固定端口 `45321`（`vite.config.ts`，`strictPort: true`，host `0.0.0.0`）。
+
+常用命令（与 `package.json` 一致）：
+
+```bash
+npm ci
+npm run dev
+npm test
+npm run lint
+npm run build
+npm run preview
+VITE_BASE=/tan-fitness/ npm run build
+```
+
+`npm test` 依次运行：
+
+- `scripts/repro-crash.ts`：旧数据水合、不白屏
+- `scripts/test-sync.ts`：Gist 合并
+- `scripts/test-workout.ts`：休息计时、选动作、上次重量
+- `scripts/test-targets.ts`：训练日 / 休息日目标
+- `scripts/test-plans.ts`：多计划与计划合并
+- `scripts/test-macros.ts`：餐次营养素与蛋白粉
+
+`npm run build` 是 `tsc -b && vite build && node scripts/pages-fallback.mjs`。`npm run lint` 是 `oxlint`。路径别名 `@` 指向 `src/`。
+
+## 2. 代码结构与核心模块
+
+```
+src/types.ts                 数据模型、DATA_VERSION（当前为 2）、默认值
+src/lib/hydrate.ts           读入迁移：unwrap 备份、hydrateSettings / hydrateLog / hydrateAppData
+src/lib/storage.ts           localStorage 单例、写入、导入导出、训练会话操作
+src/lib/stats.ts             摄入、蛋白粉、热缺、训练日目标
+src/lib/workout.ts           默认计划、上次重量、休息时钟、水合训练数据
+src/lib/dates.ts             本地日期，formatMd 为 10/17 这种格式
+src/lib/coerce.ts            宽松读数，避免脏数据抛错
+src/lib/sync/config.ts       Gist 描述、token 的 localStorage key
+src/lib/sync/gist.ts         GitHub Gist API
+src/lib/sync/merge.ts        按 updatedAt 合并，tombstones
+src/lib/sync/roundtrip.ts    pull → merge → push
+src/lib/sync/engine.ts       启动、回前台、约 4 秒防抖推送
+src/pages/TodayPage.tsx      今日：日型切换、摘要、表单
+src/pages/LogPage.tsx        日志表格 / 卡片
+src/pages/TrainPage.tsx      训练执行、休息层
+src/pages/PlansPage.tsx      训练计划编辑
+src/pages/ChartsPage.tsx     趋势图
+src/pages/SettingsPage.tsx   设置、同步、备份、恢复默认计划
+src/components/DayForm.tsx   当日饮食与身体字段
+src/components/SummaryCards.tsx  今日摄入 / 目标 / 热缺结果
+src/components/ErrorBoundary.tsx 渲染失败时的兜底
+src/App.tsx                  底栏页签；训练计划是覆盖层，不是底栏页签
+```
+
+底栏页签：`today` 今日、`log` 日志、`train` 训练、`charts` 趋势、`settings` 设置。
+
+数据流：`storage.ts` 持有内存快照，`useAppData` 用 `useSyncExternalStore` 订阅。页面不要自己读写 `localStorage` 里的主数据。
+
+## 3. 产品规则与不可违背的硬约定
+
+### 热量缺口
+
+默认方案（`burnSource: 'band'`）：
+
+`热缺 = 基础代谢(BMR) + 手环消耗 − 重叠扣减 − 摄入`
+
+- BMR 默认 `1630`（`DEFAULT_BMR_KCAL`），重叠默认 `150`（`DEFAULT_OVERLAP_KCAL`）。
+- 新一天带出 `settings.bmrDefaultKcal` 和 `settings.overlapDefaultKcal`。用户改当天的 BMR / 重叠后，该值成为之后新记录的默认；已经写下的历史日不改。
+- 旧版 v1 的 `extraBurnKcal` / `extraBurnDefaultKcal` 是加法项。迁移时重叠固定为 `150`，不要把旧「额外消耗」数字拿来当重叠。
+- `burnSource: 'tdee'` 时热缺 = `tdee − 摄入`，默认 TDEE `2300`。
+- 摄入 `totalIntake` = 早 + 中 + 晚 + 额外的热量，再加上当天蛋白粉热量。没有餐次热量且蛋白粉为 0 时，摄入视为未填写，热缺显示为空。
+- **严禁在页面 UI 上直接展示计算公式**，尤其不要在「今日」摘要里写出数字等式。`formatDeficitEquation` 只给测试和内部核对用。现有趋势页页眉、设置说明、今日「消耗与缺口」卡片里仍有公式文字；不要再扩散，改这些页面时以不展示计算式为准。
+
+### 训练日与休息日目标
+
+- 设置里分开：`trainingTargetKcal`（默认沿用旧的 `targetKcal`，当前默认 `2000`）和 `restTargetKcal`（默认 `1800`）。`targetKcal` 保留为训练日缺省的回退，不要删。
+- 今日页可切换 `训练日` / `休息日`。该日已有训练会话则默认训练日，否则默认休息日。手动切换写入当天记录：`dayKind`、`dayKindManual: true`、`intakeTargetKcal`。
+- `dayKind` 与 `intakeTargetKcal` 在记录时冻结。之后改设置，**绝对不能回写历史日期**的类型或目标。
+- 旧日志缺少这些字段时，迁移会盖上当时的单一 `targetKcal`（不是突然改成 1800），并且不改 `updatedAt`。有会话或 `strengthTraining === true` 的旧日记为训练日。
+- 开始一场训练时，若当天已有日志且不是手动日型，可以把该日升为训练日并写入当时的训练日目标。不要因为开始训练就新建一条饮食日志。
+- 今日的剩余摄入和进度条使用当天目标，不用设置里的实时值去改已经冻结的日子。
+
+### 每餐营养素与蛋白粉
+
+- 早 / 中 / 晚 / 额外各自有热量和可选的碳水、蛋白质：`breakfastKcal`、`breakfastCarbsG`、`breakfastProteinG`，中晚额外同理（`lunch*`、`dinner*`、`extra*`）。
+- 留空保持未设置，不要回写成 `0`。合计展示时，缺失按 `0` 计。
+- 蛋白粉勺数 `proteinScoops` 会从上次记录带到新的一天（`settings.lastProteinScoops`）。这个沿用行为要保留。
+- 每勺默认：`130` kcal、`24` g 蛋白、`4` g 碳水（`scoopKcal` / `scoopProteinG` / `scoopCarbsG`）。设置里可改，并像 BMR 一样记住。
+- 勺数 `>= 1` 时，按 `勺数 × 当天冻结的每勺参数` 单独加进当日热量、蛋白质、碳水。`0` 勺或空不加。
+- 蛋白粉是独立一行（例如 `蛋白粉: 130 kcal · 24g 蛋白 · 4g 碳水`），不要再写进某一餐，否则会重复计算。
+- 当天记录上冻结 `powderKcalPerScoop`、`powderProteinPerScoop`、`powderCarbsPerScoop`。之后改设置不回写已保存的日子。旧日志若已有勺数但没有这三项，迁移时盖上 `130 / 24 / 4`，不改 `updatedAt`。
+
+### 训练计划与执行
+
+- `workout.plans[]` 是计划源数据。每套计划有 `id`、`name`、`days`。每个训练日有热身（`isWarmup`）和正式动作；动作有名称、组数、次数、休息秒数、备注。
+- `activePlanId` 是当前计划。`workout.templates` 始终镜像当前计划的训练日，训练页读的是当前计划。
+- 旧数据没有 `plans` 时，把已有 `templates` 收成第一套计划，id `tan-ppl`，名称 `谭式推拉腿`，并设为当前。自定义过的模板内容必须保留。
+- 可新建（空白或复制）、改名、删除（需确认，最后一套不能删）、编辑训练日和动作（增删改、排序）。
+- 「恢复谭式默认」只把 `tan-ppl` 恢复成默认动作并设为当前，不删除其他计划，也不清训练历史。
+- 休息倒计时必须稳定：休息层是独立固定层，不要让 iPhone 视口跳动或闪烁。完成一组有短防连点锁。
+- 用户点选某个动作后，它保持为当前动作。休息结束、完成一组、重渲染、同步，都不能把它拉回模板顺序。只有当前动作的组全部完成后，才跳到下一个未完成动作，并跳过已完成的动作。撤销要回到上一组和上一动作。`restAdvanceFrom` 只在刚做完该动作最后一组时设置；手动选择会清掉它。
+- 开始训练时，按动作 id 查找最近一次同动作的重量，id 对不上再用名称。提示格式类似 `上次: 40kg × 10 (10/17)`。开始前也可以填重量，写入 `weightMemory`，下一场要能带出。历史重量优先，除非记忆的 `updatedAt` 更新。
+- 过去的训练会话不因改计划而改写。
+
+## 4. 数据持久化、迁移与同步红线
+
+### 存储 key
+
+| key | 位置 | 用途 |
+| --- | --- | --- |
+| `jianzhi-log-v1` | `localStorage` | 主数据 `AppData` |
+| `jianzhi-gist-token` | `localStorage` | 用户自己的 GitHub token，导出时必须排除 |
+| `jianzhi-sync-meta` | `localStorage` | 同步开关、gist id、上次同步时间 |
+| `jianzhi-ui-v1` | `sessionStorage` | `{ tab, date }` |
+| `jianzhi-install-tip-dismissed` | `localStorage` | 安装提示已关闭 |
+| `jianzhi-offline-ready` | `localStorage` | Service Worker 离线就绪标记 |
+
+主数据损坏时进入只读，不要用空数据覆盖原 JSON。
+
+### 核心结构
+
+`AppData`：`version`（`2`）、`settings`、`settingsUpdatedAt`、`logs`、`workout`、`tombstones`。
+
+`DailyLog` 按 `date`（`YYYY-MM-DD`）一条。除上面的饮食、日型、蛋白粉字段外，还有体重、腰围、步数、力量训练、有氧、BMR、重叠、手环、备注、`updatedAt`。
+
+`WorkoutStore`：`restSecDefault`、`plans`、`activePlanId`、`activePlanUpdatedAt`、`templates`（当前计划镜像）、`sessions`、`activeSessionId`、`weightMemory`。
+
+`Tombstones`：`logs`（按日期）、`sessions`（按会话 id）、`plans`（按计划 id），值是删除时间。
+
+备份导出（`exportRawStorage`）格式：
+
+```json
+{
+  "kind": "jianzhi-notes-backup",
+  "exportedAt": "...",
+  "loadError": null,
+  "data": { },
+  "localStorage": { }
+}
+```
+
+`localStorage` 包里不含 token。导入要能读这种包装，也能读直接的 `AppData`，以及把 `jianzhi-log-v1` 字符串嵌在备份里的旧导出。
+
+### Gist 同步
+
+- 同步文档 `kind` 为 `jianzhi-notes-sync`，文件名 `data.json`，gist 描述 `jianzhi-notes-sync`，私密 gist。
+- 合并前两边都先 `hydrateAppData`。日志、会话、计划按 `updatedAt` 取较新的整条。设置整份按 `settingsUpdatedAt` 取较新。`activePlanId` 按 `activePlanUpdatedAt`。`weightMemory` 按动作 id、较新的 `updatedAt`。
+- tombstone 时间不早于记录的 `updatedAt` 时，删除生效，避免另一台设备把已删记录推回来。
+- 同步载荷会去掉会话上的 `restEndsAt`、`restLockUntil`，并把 `activeSessionId` 设为 `undefined`。本机正在进行的会话要保留本地的当前动作下标和休息状态。
+- 进行中的同步不能用开始时的旧快照盖掉用户刚做的修改（例如刚选的动作）。
+- token 只由用户在设置里填写，存在本机。**禁止写进源码、提交、Gist 正文或导出文件。** 同步前后用 `assertNoSecrets` 检查。
+
+### 向后兼容
+
+- 任何新字段都要能从旧 JSON 水合出来。缺字段用默认或迁移补上，不要丢日志、会话、计划、设置。
+- `hydrateAppData` 必须吞掉坏数据并返回可读结构，不能白屏。
+- 保留根节点和按页签的 `ErrorBoundary`。
+- 旧 `version < 2` 仍走重叠迁移。不要为了新功能提高版本号却不写迁移。
+- 改合并逻辑时，旧客户端只带 `templates`、不带 `plans` 的数据，仍要能并进 `谭式推拉腿`，且不能抹掉本机其他计划。
+
+## 5. 产品演进背景
+
+这是单人使用的减脂期记录工具：每天记空腹体重、腰围、步数、饮食热量与蛋白质，并对照训练日或休息日的摄入目标看热缺。训练以推 / 拉 / 腿力量课为主，热身在正式组之前，组间有休息计时，并可记有氧。数据默认只留在本机，需要时再用用户自己的 GitHub Gist 在设备间合并。
+
+不要在文档、提交说明或示例数据里写入真实姓名、体重目标以外的个人隐私、token 或生产账号。示例数据若要保留，只用仓库里已有的演示记录。
